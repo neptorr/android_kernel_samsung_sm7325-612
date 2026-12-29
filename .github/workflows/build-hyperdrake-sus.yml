@@ -33,34 +33,80 @@ jobs:
           curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-16.0.0_r1/clang-r547379.tar.gz" | tar -xz -C "$HOME/clang"
           "$HOME/clang/bin/clang" --version
 
+      - name: Download Android Rust 1.82.0 + bindgen
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/rust" "$HOME/clang-tools"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/rust/+archive/refs/tags/android-16.0.0_r1/linux-x86/1.82.0.tar.gz" | tar -xz -C "$HOME/rust"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/refs/tags/android-16.0.0_r1/linux-x86/bin.tar.gz" | tar -xz -C "$HOME/clang-tools"
+          "$HOME/rust/bin/rustc" --version
+          ls -la "$HOME/clang-tools/" | grep bindgen || true
+          "$HOME/clang-tools/bindgen" --version || true
+          ls -d "$HOME/rust/lib/rustlib/src/rust/library" "$HOME/rust/src/stdlibs" 2>/dev/null || true
+
       - name: Configure and build kernel
         env:
-          PATH: /home/runner/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          PATH: /home/runner/clang/bin:/home/runner/rust/bin:/home/runner/clang-tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           ARCH: arm64
           SUBARCH: arm64
           LLVM: "1"
           LLVM_IAS: "1"
           DTC_FLAGS: "-@"
+          LIBCLANG_PATH: /home/runner/clang/lib
         run: |
           set -euo pipefail
           OUT="$PWD/out"
           mkdir -p "$OUT"
 
+          # Detect RUST_LIB_SRC layout in Android prebuilts/rust
+          if [ -d "$HOME/rust/src/stdlibs/library" ]; then
+            RUST_LIB_SRC="$HOME/rust/src/stdlibs/library"
+          elif [ -d "$HOME/rust/lib/rustlib/src/rust/library" ]; then
+            RUST_LIB_SRC="$HOME/rust/lib/rustlib/src/rust/library"
+          else
+            echo "ERROR: could not find Rust library sources!"
+            find "$HOME/rust" -maxdepth 4 -name "library" -type d
+            exit 1
+          fi
+          echo "Using RUST_LIB_SRC=$RUST_LIB_SRC"
+
+          # Verify Rust is available to Kbuild BEFORE configuring
+          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            RUSTC="$HOME/rust/bin/rustc" \
+            BINDGEN="$HOME/clang-tools/bindgen" \
+            RUST_LIB_SRC="$RUST_LIB_SRC" \
+            rustavailable
+
           # Generate merged config matching sm7325.bzl (gki_defconfig + sm7325.config + a52sxq.config)
-          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            RUSTC="$HOME/rust/bin/rustc" \
+            BINDGEN="$HOME/clang-tools/bindgen" \
+            RUST_LIB_SRC="$RUST_LIB_SRC" \
+            gki_defconfig
           scripts/kconfig/merge_config.sh -m -O "$OUT" \
             "$OUT/.config" \
             arch/arm64/configs/vendor/sm7325.config \
             arch/arm64/configs/vendor/a52sxq.config
-          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            RUSTC="$HOME/rust/bin/rustc" \
+            BINDGEN="$HOME/clang-tools/bindgen" \
+            RUST_LIB_SRC="$RUST_LIB_SRC" \
+            olddefconfig
 
-          # Sanity-check BakaSU / SuSFS / NoMount flags
-          grep -E "CONFIG_KSU|CONFIG_NOMOUNT" "$OUT/.config" || true
+          # Hard-assert critical configs so we never ship a broken build again
+          for cfg in CONFIG_RUST=y CONFIG_ASHMEM=y CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_NOMOUNT=y CONFIG_EROFS_FS=y; do
+            grep -qx "$cfg" "$OUT/.config" || { echo "ERROR: missing required $cfg in .config!"; grep -E "CONFIG_RUST|CONFIG_ASHMEM|CONFIG_KSU|CONFIG_NOMOUNT|CONFIG_EROFS" "$OUT/.config" || true; exit 1; }
+          done
+          echo "All required configs verified (RUST, ASHMEM, KSU, SUSFS, NOMOUNT, EROFS)!"
 
           # Build Image, modules, and dtbs
-          make -j"$(nproc)" O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 DTC_FLAGS="-@" Image modules dtbs
+          make -j"$(nproc)" O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 DTC_FLAGS="-@" \
+            RUSTC="$HOME/rust/bin/rustc" \
+            BINDGEN="$HOME/clang-tools/bindgen" \
+            RUST_LIB_SRC="$RUST_LIB_SRC" \
+            Image modules dtbs
 
-      - name: Collect artifacts
+      - name: Collect and strip artifacts
         run: |
           set -euo pipefail
           mkdir -p dist/modules dist/dtbs
@@ -68,22 +114,24 @@ jobs:
           cp out/System.map dist/
           cp out/.config dist/kernel.config
 
-          # Copy all compiled modules (flatten to match Kleaf dist)
+          # Copy all compiled modules and strip debug symbols
           find out -name "*.ko" -exec cp {} dist/modules/ \;
           if [ -f out/techpack/wlan/qcacld-3.0/wlan.ko ]; then
             cp out/techpack/wlan/qcacld-3.0/wlan.ko dist/modules/qca_cld3_wlan.ko
           fi
+          "$HOME/clang/bin/llvm-strip" --strip-debug dist/modules/*.ko
 
           # Copy DTBs / DTBOs
           find out/arch/arm64/boot/dts -name "*.dtb" -o -name "*.dtbo" | xargs -r -I{} cp {} dist/dtbs/
 
           ls -lh dist/
+          du -sh dist/modules
           echo "Total modules: $(ls -1 dist/modules/*.ko 2>/dev/null | wc -l)"
           echo "Total dtbs/dtbos: $(ls -1 dist/dtbs/ 2>/dev/null | wc -l)"
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HyperDrake-SUS-a52sxq-6.12
+          name: HyperDrake-SUS-a52sxq-6.12-ashmem
           path: dist/
           retention-days: 14
