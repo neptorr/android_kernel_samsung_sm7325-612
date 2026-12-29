@@ -1,0 +1,89 @@
+name: Build HyperDrake SUS (a52sxq)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio device-tree-compiler flex \
+            libelf-dev libncurses-dev libssl-dev lz4 python3 rsync zstd kmod curl tar
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: 17.0-hyperdrake-sus
+          fetch-depth: 1
+
+      - name: Download Android Clang r547379 (LLVM 20)
+        run: |
+          mkdir -p "$HOME/clang"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-16.0.0_r1/clang-r547379.tar.gz" | tar -xz -C "$HOME/clang"
+          "$HOME/clang/bin/clang" --version
+
+      - name: Configure and build kernel
+        env:
+          PATH: /home/runner/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          LLVM_IAS: "1"
+          DTC_FLAGS: "-@"
+        run: |
+          set -euo pipefail
+          OUT="$PWD/out"
+          mkdir -p "$OUT"
+
+          # Generate merged config matching sm7325.bzl (gki_defconfig + sm7325.config + a52sxq.config)
+          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" \
+            arch/arm64/configs/vendor/sm7325.config \
+            arch/arm64/configs/vendor/a52sxq.config
+          make O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+          # Sanity-check BakaSU / SuSFS / NoMount flags
+          grep -E "CONFIG_KSU|CONFIG_NOMOUNT" "$OUT/.config" || true
+
+          # Build Image, modules, and dtbs
+          make -j"$(nproc)" O="$OUT" ARCH=arm64 LLVM=1 LLVM_IAS=1 DTC_FLAGS="-@" Image modules dtbs
+
+      - name: Collect artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist/modules dist/dtbs
+          cp out/arch/arm64/boot/Image dist/
+          cp out/System.map dist/
+          cp out/.config dist/kernel.config
+
+          # Copy all compiled modules (flatten to match Kleaf dist)
+          find out -name "*.ko" -exec cp {} dist/modules/ \;
+          if [ -f out/techpack/wlan/qcacld-3.0/wlan.ko ]; then
+            cp out/techpack/wlan/qcacld-3.0/wlan.ko dist/modules/qca_cld3_wlan.ko
+          fi
+
+          # Copy DTBs / DTBOs
+          find out/arch/arm64/boot/dts -name "*.dtb" -o -name "*.dtbo" | xargs -r -I{} cp {} dist/dtbs/
+
+          ls -lh dist/
+          echo "Total modules: $(ls -1 dist/modules/*.ko 2>/dev/null | wc -l)"
+          echo "Total dtbs/dtbos: $(ls -1 dist/dtbs/ 2>/dev/null | wc -l)"
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperDrake-SUS-a52sxq-6.12
+          path: dist/
+          retention-days: 14
